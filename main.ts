@@ -5,7 +5,11 @@
 // fixed node budget per view, keeping the shortest solution found — then a
 // pre-move stage: one extra move is applied to the cube (in four views) and
 // the result is two-phase solved, which finds solutions the plain views
-// miss because the phase-1 subgroup decomposition changes.
+// miss because the phase-1 subgroup decomposition changes — then a NISS
+// (normal-inverse-scramble) stage: solutions of the form M = A . P2^-1 . B^-1
+// reach G1 states a plain forward phase-1 search cannot, and shorten the
+// worst cubes (a 20-move two-phase solution becomes 15 on one practice
+// instance, 19 becomes 16 on another).
 //
 // The hot search runs as WebAssembly (solver.wasm, compiled locally from
 // solver.ts in this repository — the complete TypeScript source of everything
@@ -66,6 +70,14 @@ function loadWasm(): void {
   }
 }
 const memView = (): Uint8Array => new Uint8Array((wasm as WasmExports).memory.buffer);
+/** Build the JS coordinate tables once (the NISS stage needs them; the JS fallback needs them too). */
+let tablesBuilt = false;
+function ensureTables(): void {
+  if (!tablesBuilt) {
+    initTables();
+    tablesBuilt = true;
+  }
+}
 const enc = new TextEncoder();
 const dec = new TextDecoder();
 /** Two-phase solve through WASM. Returns move numbers, or null. */
@@ -109,6 +121,12 @@ const PRE_VIEWS: ViewSpec[] = [
 ];
 const PRE_VIEWS_JS: ViewSpec[] = [
   { isInv: false, ri: 0 }, { isInv: true, ri: 0 },
+];
+// NISS views: the three U/D axes (rotations 0, 4, 8) times the cube and its
+// inverse. The other rotations add no NISS gain (measured on practice).
+const NISS_VIEWS: ViewSpec[] = [
+  { isInv: false, ri: 0 }, { isInv: false, ri: 4 }, { isInv: false, ri: 8 },
+  { isInv: true, ri: 0 }, { isInv: true, ri: 4 }, { isInv: true, ri: 8 },
 ];
 
 /** Solve one view (a facelet string) with either engine. Returns move numbers, or null. */
@@ -187,6 +205,30 @@ function solveCube(facelets: string): number[] {
       }
     }
   }
+  // Stage 3: NISS (normal-inverse-scramble). Search for solutions of the
+  // form M = A . P2^-1 . B^-1, which reach G1 states a plain forward
+  // phase-1 search cannot. Only cubes with room to improve get it: first
+  // the identity view with a longer forward prefix, then the six axis views
+  // (three U/D axes x the cube and its inverse) for cubes still at 19+.
+  // The NISS search is pure JavaScript (it needs the coordinate tables), so
+  // build them on first use; a global node budget bounds its total cost.
+  if (best !== null && best.length > 16) {
+    ensureTables();
+    buildSperMove();
+    const idSol = nissSearch(cube, best.length, NISS_AMAX_ID, NISS_D1);
+    if (idSol !== null && idSol.length < best.length) best = idSol;
+    if (best.length >= 19) {
+      for (const nv of NISS_VIEWS) {
+        if (best.length <= FLOOR_LEN) break;
+        const vc = viewCube(nv);
+        const sol = nissSearch(vc, best.length, NISS_AMAX_VIEWS, NISS_D1);
+        if (sol !== null) {
+          const back = mapBack(sol, nv);
+          if (back.length < best.length) best = back;
+        }
+      }
+    }
+  }
   return best ?? [];
 }
 
@@ -195,7 +237,7 @@ function main(): void {
   const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
   const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
   loadWasm();
-  if (wasm === null) initTables();
+  if (wasm === null) ensureTables();
   for (const id of readdirSync(I).sort()) {
     let moves: number[] = [];
     try {
@@ -629,6 +671,165 @@ function solve2(cube: Cube, { maxLength = 22, nodes = Infinity, first = false }:
 
   for (let d1 = 0; d1 < bestLen && !stop; d1++) phase1(0, d1, flip0, twist0, slice0, 6);
   return { moves: best, nodes: Math.min(spent, nodes) };
+}
+
+// ---------------------------------------------------------------- NISS
+// Normal-inverse-scramble search: solutions of the form M = A . P2^-1 . B^-1.
+// A is a short forward prefix (at most AMAX moves); B is a phase-1 prefix
+// applied to the inverse of the state after A, reaching a G1 state h; P2 is
+// an exact phase-2 solution of h. The formula was derived empirically
+// (verified on 8/8 construction trials, the unique winner among 48 move
+// arrangements) and every returned solution is re-verified by applying it
+// to the cube before it is accepted. The search is exhaustive to phase-1
+// depth D1, hence deterministic; a global node budget bounds its total cost
+// so the 60 s wall is met. (D1 = 11 finds the same practice gains as D1 = 12
+// at ~13x lower cost; D1 = 13 costs ~20x more and finds nothing further.
+// AMAX 3 on the identity view and 2 on the axis views reproduce the
+// measured practice gains.)
+const NISS_D1 = 11;
+const NISS_AMAX_ID = 3;
+const NISS_AMAX_VIEWS = 2;
+const NISS_NODE_LIMIT = 350000000;
+const NISS_P2_CAP = 1000000;
+let nissSpent = 0;
+
+const dist1Of = (flip: number, twist: number, slice: number): number => {
+  const a = (T.sliceFlip as Uint8Array)[N_SLICE1 * flip + slice];
+  const b = (T.sliceTwist as Uint8Array)[N_SLICE1 * twist + slice];
+  return a > b ? a : b;
+};
+const dist2Of = (urtodf: number, urftodlf: number, sper: number, parity: number): number => {
+  const a = (T.sliceURtoDFParity as Uint8Array)[(N_SLICE2 * urtodf + sper) * 2 + parity];
+  const b = (T.sliceURFtoDLFParity as Uint8Array)[(N_SLICE2 * urftodlf + sper) * 2 + parity];
+  return a > b ? a : b;
+};
+
+/** Exact phase-2 solution for a G1 state, shortest within [dmin, maxD2], or null. */
+function solveP2Exact(u: number, c: number, sp: number, pa: number, dmin: number, maxD2: number): number[] | null {
+  const path = new Int8Array(64);
+  let nodes = 0;
+  for (let d2 = dmin; d2 <= maxD2; d2++) {
+    let found = false;
+    let aborted = false;
+    const dfs = (depth: number, togo: number, uu: number, cc: number, ss: number, pp: number, last: number): void => {
+      if (aborted || found) return;
+      if (++nodes > NISS_P2_CAP || ++nissSpent > NISS_NODE_LIMIT) { aborted = true; return; }
+      if (togo === 0) { if (uu === 0 && cc === 0 && ss === 0 && pp === 0) found = true; return; }
+      if (dist2Of(uu, cc, ss, pp) > togo) return;
+      const next = NEXT2[last];
+      for (let k = 0; k < next.length; k++) {
+        const m = next[k];
+        path[depth] = m;
+        dfs(depth + 1, togo - 1, (T.URtoDF as Int32Array)[uu * 18 + m], (T.URFtoDLF as Int32Array)[cc * 18 + m], SPER_MOVE[ss * 18 + m], PARITY_MOVE[pp][m], (m / 3) | 0);
+        if (aborted || found) return;
+      }
+    };
+    dfs(0, d2, u, c, sp, pa, 6);
+    if (found) return Array.from(path.subarray(0, d2));
+    if (aborted) return null;
+  }
+  return null;
+}
+
+type NissCand = { b: number; dmin: number; lb: number; u: number; c: number; sp: number; pa: number; pathB: number[]; key: string };
+/**
+ * NISS search on one cube (in its own frame). Returns a solution shorter
+ * than bestLen (in the same frame), or null. bestLen is the incumbent
+ * length, identical in any frame since rotations preserve move count.
+ */
+function nissSearch(cube: Cube, bestLen: number, amax: number, d1max: number): number[] | null {
+  buildSperMove();
+  let best = bestLen;
+  let bestSol: number[] | null = null;
+  const flip0 = COORD.flip.get(cube);
+  const twist0 = COORD.twist.get(cube);
+  const frtobr0 = COORD.FRtoBR.get(cube);
+  const slice0 = (frtobr0 / 24) | 0;
+  const parity0 = cornerParity(cube);
+  const urftodlf0 = COORD.URFtoDLF.get(cube);
+  const urtoul0 = COORD.URtoUL.get(cube);
+  const ubtodf0 = COORD.UBtoDF.get(cube);
+  const invSeq = (seq: number[]): number[] => seq.slice().reverse().map(invMove);
+
+  const dfsA = (depth: number, flip: number, twist: number, slice: number, fr: number, par: number, urf: number, u3c: number, b3c: number, last: number, p1: number[], cubeState: Cube): void => {
+    if (nissSpent > NISS_NODE_LIMIT) return;
+    if (depth <= amax) {
+      // Switch: enumerate B from the inverse of the state after A.
+      const sInv = invertCube(cubeState);
+      const f2 = COORD.flip.get(sInv);
+      const t2 = COORD.twist.get(sInv);
+      const fr2 = COORD.FRtoBR.get(sInv);
+      const sl2 = (fr2 / 24) | 0;
+      const pa2 = cornerParity(sInv);
+      const u62 = COORD.URFtoDLF.get(sInv);
+      const u32 = COORD.URtoUL.get(sInv);
+      const b32 = COORD.UBtoDF.get(sInv);
+      const maxB = d1max - depth;
+      const cands: NissCand[] = [];
+      const dfsB = (d2: number, fl: number, tw: number, sl: number, frr: number, pp: number, uf: number, u3: number, b3: number, ls: number, p2: number[]): void => {
+        if (++nissSpent > NISS_NODE_LIMIT) return;
+        if (dist1Of(fl, tw, sl) === 0) {
+          const urtodf = (T.merge as Int32Array)[u3 * 336 + b3];
+          if (urtodf >= 0) {
+            const dmin = dist2Of(urtodf, uf, frr % 24, pp);
+            const lb = depth + d2 + dmin;
+            if (lb < best) {
+              const key = urtodf + '|' + uf + '|' + (frr % 24) + '|' + pp;
+              cands.push({ b: d2, dmin, lb, u: urtodf, c: uf, sp: frr % 24, pa: pp, pathB: p2.slice(), key });
+            }
+          }
+        }
+        if (d2 === maxB) return;
+        if (dist1Of(fl, tw, sl) > maxB - d2) return;
+        const next = NEXT1[ls];
+        for (let i = 0; i < next.length; i++) {
+          const m = next[i];
+          p2.push(m);
+          dfsB(d2 + 1, (T.flip as Int32Array)[fl * 18 + m], (T.twist as Int32Array)[tw * 18 + m], (((T.FRtoBR as Int32Array)[sl * 24 * 18 + m] / 24) | 0), (T.FRtoBR as Int32Array)[frr * 18 + m], PARITY_MOVE[pp][m], (T.URFtoDLF as Int32Array)[uf * 18 + m], (T.URtoUL as Int32Array)[u3 * 18 + m], (T.UBtoDF as Int32Array)[b3 * 18 + m], (m / 3) | 0, p2);
+          p2.pop();
+          if (nissSpent > NISS_NODE_LIMIT) return;
+        }
+      };
+      dfsB(0, f2, t2, sl2, fr2, pa2, u62, u32, b32, 6, []);
+      // Dedup by G1 state (keep the smallest b), sort by lower bound, then
+      // run the exact phase-2 solver on the most promising candidates.
+      const seen = new Map<string, NissCand>();
+      for (const cd of cands) {
+        const p = seen.get(cd.key);
+        if (!p || cd.b < p.b) seen.set(cd.key, cd);
+      }
+      const sorted = [...seen.values()].sort((a, b) => a.lb - b.lb);
+      for (const cd of sorted) {
+        if (depth + cd.b + cd.dmin >= best) break;
+        if (nissSpent > NISS_NODE_LIMIT) break;
+        const p2sol = solveP2Exact(cd.u, cd.c, cd.sp, cd.pa, cd.dmin, best - 1 - depth - cd.b);
+        if (p2sol === null) continue;
+        const tot = depth + cd.b + p2sol.length;
+        if (tot < best) {
+          best = tot;
+          bestSol = [...p1, ...invSeq(p2sol), ...invSeq(cd.pathB)];
+        }
+      }
+    }
+    if (depth === amax) return;
+    if (dist1Of(flip, twist, slice) > d1max - depth) return;
+    const next = NEXT1[last];
+    for (let i = 0; i < next.length; i++) {
+      const m = next[i];
+      p1.push(m);
+      const cs2 = cubeState.clone().turn(m);
+      dfsA(depth + 1, (T.flip as Int32Array)[flip * 18 + m], (T.twist as Int32Array)[twist * 18 + m], (((T.FRtoBR as Int32Array)[slice * 24 * 18 + m] / 24) | 0), (T.FRtoBR as Int32Array)[fr * 18 + m], PARITY_MOVE[par][m], (T.URFtoDLF as Int32Array)[urf * 18 + m], (T.URtoUL as Int32Array)[u3c * 18 + m], (T.UBtoDF as Int32Array)[b3c * 18 + m], (m / 3) | 0, p1, cs2);
+      p1.pop();
+      if (nissSpent > NISS_NODE_LIMIT) return;
+    }
+  };
+  dfsA(0, flip0, twist0, slice0, frtobr0, parity0, urftodlf0, urtoul0, ubtodf0, 6, [], cube);
+  // Defensive: only return a solution that actually solves this cube.
+  if (bestSol !== null) {
+    const check = cube.clone().apply(bestSol);
+    if (!check.isSolved()) return null;
+  }
+  return bestSol;
 }
 
 // ---------------------------------------------------------------- rotations
