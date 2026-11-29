@@ -2,22 +2,220 @@
 //
 // Strategy: Herbert Kociemba's two-phase algorithm, run over twelve views
 // (three U/D axes x two rotations per axis x the cube and its inverse) with a
-// fixed node budget per view, keeping the shortest solution found. The cube
-// model and the coordinate/table machinery follow cubejs 1.3.2 (MIT, see
-// NOTICE) as the kit's house baseline does; the search, the multi-view
-// schedule and the node-count (never wall-clock) budgeting are this entry's own.
+// fixed node budget per view, keeping the shortest solution found — then a
+// pre-move stage: one extra move is applied to the cube (in four views) and
+// the result is two-phase solved, which finds solutions the plain views
+// miss because the phase-1 subgroup decomposition changes.
+//
+// The hot search runs as WebAssembly (solver.wasm, compiled locally from
+// solver.ts in this repository — the complete TypeScript source of everything
+// the entry runs is in the repo), which is about 1.8x faster than the same
+// search in JavaScript. If the WASM module cannot be loaded for any reason,
+// the entry falls back to a pure-JavaScript two-phase solver (solve2 below,
+// the same algorithm node for node) with reduced pre-move budgets so the
+// 60-second wall is still met.
 //
 // Determinism: every budget is a node count. No clock, no randomness, no
 // environment-derived variation: the same input always yields the same bytes.
+// The WASM module reads no clock and no randomness either.
 //
 // Usage (grading): node /bot/main.ts with MAKEFUN_INPUT_DIR / MAKEFUN_OUTPUT_DIR.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const FACES = 'URFDLB';
+const moveName = (m: number): string => FACES[(m / 3) | 0] + ['', '2', "'"][m % 3];
+const invMove = (m: number): number => ((m / 3) | 0) * 3 + (m % 3 === 0 ? 2 : m % 3 === 2 ? 0 : 1);
+const parseMoves = (s: string): number[] => s.trim() === '' ? [] : s.trim().split(/\s+/).map((t) => {
+  const f = FACES.indexOf(t[0]);
+  return f * 3 + (t.length === 1 ? 0 : t[1] === '2' ? 1 : 2);
+});
+
+// ---------------------------------------------------------------- WASM solver
+// The WASM module exposes: init(), inPtr(), outPtr(), nodesSpent() and
+// solve(maxLen, nodes, first, mode, p2cap) -> move count, or -1. The input
+// facelet string (54 bytes) is written into the module's memory at inPtr();
+// the solution is written as ASCII move names at outPtr(), zero-terminated.
+type WasmExports = {
+  memory: WebAssembly.Memory;
+  init: () => void;
+  inPtr: () => number;
+  outPtr: () => number;
+  nodesSpent: () => number;
+  solve: (maxLen: number, nodes: number, first: number, mode: number, p2cap: number) => number;
+};
+let wasm: WasmExports | null = null;
+function loadWasm(): void {
+  try {
+    const here = dirname(fileURLToPath(import.meta.url));
+    const bytes = readFileSync(join(here, 'solver.wasm'));
+    // WebAssembly.instantiate is async; the driver runs after this module
+    // loads, so use the synchronous constructor instead: it is deterministic
+    // and available in Node 22 for a module of this size.
+    const mod = new WebAssembly.Module(bytes);
+    const inst = new WebAssembly.Instance(mod, {
+      env: {
+        abort: (): never => { throw new Error('wasm abort'); },
+      },
+    });
+    wasm = inst.exports as unknown as WasmExports;
+    wasm.init();
+  } catch {
+    wasm = null;
+  }
+}
+const memView = (): Uint8Array => new Uint8Array((wasm as WasmExports).memory.buffer);
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+/** Two-phase solve through WASM. Returns move numbers, or null. */
+function solveWasm(facelets: string, maxLen: number, nodes: number, first: boolean): number[] | null {
+  if (wasm === null) return null;
+  const mem = memView();
+  mem.set(enc.encode(facelets), wasm.inPtr());
+  const len = wasm.solve(maxLen, nodes, first ? 1 : 0, 0, 0);
+  if (len < 0) return null;
+  if (len === 0) return [];
+  const bytes = mem.slice(wasm.outPtr(), wasm.outPtr() + 1024);
+  let end = 0;
+  while (end < bytes.length && bytes[end] !== 0) end++;
+  return parseMoves(dec.decode(bytes.slice(0, end)));
+}
+
+// ---------------------------------------------------------------- driver
+// Budgets are node counts (never wall clock). The WASM path is ~1.8x faster
+// than the JS path, so the pre-move stage is wider there; the JS fallback
+// uses narrower pre-move budgets to stay inside the 60 s wall.
+const FIRST_NODES = 5000000;
+const DEEP_NODES = 4000000;
+const PRE_NODES_WASM = 500000;
+const PRE_NODES_JS = 250000;
+// A solution of 14 moves scores 1,000 on every instance (par is 14..16),
+// so there is nothing left to improve at that length.
+const FLOOR_LEN = 14;
+const MAX_LENGTH = 22;
+
+type ViewSpec = { isInv: boolean; ri: number };
+// The twelve two-phase views: the three U/D axes (rotations 0, 4, 8) times
+// two rotations per axis times the cube and its inverse.
+const VIEWS: ViewSpec[] = [
+  { isInv: false, ri: 0 }, { isInv: false, ri: 1 }, { isInv: false, ri: 4 }, { isInv: false, ri: 5 }, { isInv: false, ri: 8 }, { isInv: false, ri: 9 },
+  { isInv: true, ri: 0 }, { isInv: true, ri: 1 }, { isInv: true, ri: 4 }, { isInv: true, ri: 5 }, { isInv: true, ri: 8 }, { isInv: true, ri: 9 },
+];
+// Pre-move views: the identity view of the cube and its inverse, plus the
+// second U/D axis (rotation 4) of each.
+const PRE_VIEWS: ViewSpec[] = [
+  { isInv: false, ri: 0 }, { isInv: true, ri: 0 }, { isInv: false, ri: 4 }, { isInv: true, ri: 4 },
+];
+const PRE_VIEWS_JS: ViewSpec[] = [
+  { isInv: false, ri: 0 }, { isInv: true, ri: 0 },
+];
+
+/** Solve one view (a facelet string) with either engine. Returns move numbers, or null. */
+function solveView(facelets: string, maxLen: number, nodes: number, first: boolean): number[] | null {
+  if (wasm !== null) return solveWasm(facelets, maxLen, nodes, first);
+  const c = Cube.fromFacelets(facelets);
+  if (c === null) return null;
+  const r = solve2(c, { maxLength: maxLen, nodes, first });
+  return r.moves;
+}
+
+function solveCube(facelets: string): number[] {
+  const cube = Cube.fromFacelets(facelets);
+  if (cube === null) return [];
+  if (cube.isSolved()) return [];
+  const inv = invertCube(cube);
+  const viewCube = (v: ViewSpec): Cube => {
+    const c = v.isInv ? inv : cube;
+    return Cube.fromFacelets(transform(c.toFacelets(), ROTS[v.ri])) as Cube;
+  };
+  const mapBack = (sol: number[], v: ViewSpec): number[] => {
+    let back = unrotateMoves(sol, ROTS[v.ri].faceMap);
+    if (v.isInv) back = back.slice().reverse().map(invMove);
+    return back;
+  };
+  const useWasm = wasm !== null;
+  const preNodes = useWasm ? PRE_NODES_WASM : PRE_NODES_JS;
+  const preViews = useWasm ? PRE_VIEWS : PRE_VIEWS_JS;
+
+  // Stage 0: lock in a valid solution (first solution, any view).
+  let best: number[] | null = null;
+  for (const v of VIEWS) {
+    const sol = solveView(viewCube(v).toFacelets(), MAX_LENGTH, FIRST_NODES, true);
+    if (sol) {
+      const back = mapBack(sol, v);
+      if (!best || back.length < best.length) best = back;
+    }
+    if (best !== null && best.length <= FLOOR_LEN) break;
+  }
+  if (best === null) {
+    // Extremely defensive fallback: a longer first solution.
+    for (const v of VIEWS) {
+      const sol = solveView(viewCube(v).toFacelets(), 30, FIRST_NODES, true);
+      if (sol) {
+        const back = mapBack(sol, v);
+        if (!best || back.length < best.length) best = back;
+      }
+    }
+  }
+  // Stage 1: improve the incumbent in every view, strictly shorter only.
+  if (best !== null && best.length > FLOOR_LEN) {
+    for (const v of VIEWS) {
+      const sol = solveView(viewCube(v).toFacelets(), best.length - 1, DEEP_NODES, false);
+      if (sol) {
+        const back = mapBack(sol, v);
+        if (back.length < best.length) best = back;
+      }
+      if (best.length <= FLOOR_LEN) break;
+    }
+  }
+  // Stage 2: pre-moves. Apply one move to a view cube and solve the result;
+  // [p, ...sol] in the view frame solves the view cube, mapped back below.
+  // A pre-move changes the phase-1 subgroup decomposition, so it finds
+  // solutions the plain views cannot reach.
+  if (best !== null && best.length > FLOOR_LEN) {
+    for (const pv of preViews) {
+      const vc = viewCube(pv);
+      for (let p = 0; p < 18; p++) {
+        if (best.length <= FLOOR_LEN) break;
+        const c2 = vc.clone().turn(p);
+        const sol = solveView(c2.toFacelets(), best.length - 2, preNodes, false);
+        if (sol) {
+          const cand = mapBack([p, ...sol], pv);
+          if (cand.length < best.length) best = cand;
+        }
+      }
+    }
+  }
+  return best ?? [];
+}
+
+// ---------------------------------------------------------------- main loop
+function main(): void {
+  const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
+  const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+  loadWasm();
+  if (wasm === null) initTables();
+  for (const id of readdirSync(I).sort()) {
+    let moves: number[] = [];
+    try {
+      const s = readFileSync(join(I, id, 'cube.txt'), 'utf8').trim();
+      moves = solveCube(s);
+    } catch {
+      moves = [];
+    }
+    mkdirSync(join(O, id), { recursive: true });
+    writeFileSync(join(O, id, 'solution.txt'), moves.map(moveName).join(' ') + '\n');
+  }
+}
 
 // ---------------------------------------------------------------- cube model
+// (Pure-JS fallback path. The cube model and the coordinate/table machinery
+// follow cubejs 1.3.2 (MIT, see NOTICE) as the kit's house baseline does;
+// the search, the multi-view schedule and the node-count budgeting are this
+// entry's own. The WASM solver in solver.ts implements the same search.)
 // The facelet string is Kociemba's: 54 letters, faces U, R, F, D, L, B, nine
 // facelets each. A cube in cubie form: cp, co (8 corners), ep, eo (12 edges).
-const FACES = 'URFDLB';
 const [URF, UFL, ULB, UBR, DFR, DLF, DBL, DRB] = [0, 1, 2, 3, 4, 5, 6, 7];
 const [UR, UF, UL, UB, DR, DF, DL, DB, FR, FL, BL, BR] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
 const f = (face: string, n: number): number => 9 * FACES.indexOf(face) + n - 1;
@@ -112,10 +310,8 @@ class Cube {
     return c;
   }
 }
-const moveName = (m: number): string => FACES[(m / 3) | 0] + ['', '2', "'"][m % 3];
-const invMove = (m: number): number => ((m / 3) | 0) * 3 + (m % 3 === 0 ? 2 : m % 3 === 2 ? 0 : 1);
 
-/** The inverse cube (as a facelet string): solving it and inverting the moves solves this cube. */
+/** The inverse cube (as a cubie cube): solving it and inverting the moves solves this cube. */
 function invertCube(cube: Cube): Cube {
   const cp = new Array(8); const co = new Array(8); const ep = new Array(12); const eo = new Array(12);
   for (let i = 0; i < 8; i++) { cp[cube.cp[i]] = i; co[cube.cp[i]] = (3 - cube.co[i]) % 3; }
@@ -504,69 +700,6 @@ function unrotateMoves(moves: number[], faceMap: number[]): number[] {
   return moves.map((m) => inv[(m / 3) | 0] * 3 + (m % 3));
 }
 
-// ---------------------------------------------------------------- driver
-// The twelve two-phase views: the three U/D axes (rotations 0, 4, 8) times two
-// rotations per axis (which differ only in move order under a node budget) times
-// the cube and its inverse. Two-phase searches differ by axis and by direction;
-// the extra rotation per axis adds move-order diversity that measurably helps.
-const VIEWS: { isInv: boolean; ri: number }[] = [
-  { isInv: false, ri: 0 }, { isInv: false, ri: 1 }, { isInv: false, ri: 4 }, { isInv: false, ri: 5 }, { isInv: false, ri: 8 }, { isInv: false, ri: 9 },
-  { isInv: true, ri: 0 }, { isInv: true, ri: 1 }, { isInv: true, ri: 4 }, { isInv: true, ri: 5 }, { isInv: true, ri: 8 }, { isInv: true, ri: 9 },
-];
-const NODES_PER_VIEW = 4000000;
-const FIRST_NODES = 5000000;
-const MAX_LENGTH = 22;
-
-const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
-const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-
-initTables();
 const ROTS = buildRotations();
 
-for (const id of readdirSync(I).sort()) {
-  let moves: number[] = [];
-  try {
-    const s = readFileSync(join(I, id, 'cube.txt'), 'utf8').trim();
-    const cube = Cube.fromFacelets(s);
-    if (cube !== null) {
-      const inv = invertCube(cube);
-      const viewCube = (v: { isInv: boolean; ri: number }): Cube => {
-        const c = v.isInv ? inv : cube;
-        return Cube.fromFacelets(transform(c.toFacelets(), ROTS[v.ri])) as Cube;
-      };
-      const mapBack = (sol: number[], v: { isInv: boolean; ri: number }): number[] => {
-        let back = unrotateMoves(sol, ROTS[v.ri].faceMap);
-        if (v.isInv) back = back.slice().reverse().map(invMove);
-        return back;
-      };
-      // Stage 0: lock in a valid solution (first solution, any view).
-      let best: number[] | null = null;
-      for (const v of VIEWS) {
-        const r = solve2(viewCube(v), { maxLength: MAX_LENGTH, nodes: FIRST_NODES, first: true });
-        if (r.moves) { best = mapBack(r.moves, v); break; }
-      }
-      if (best === null) {
-        // Extremely defensive fallback: a longer first solution.
-        for (const v of VIEWS) {
-          const r = solve2(viewCube(v), { maxLength: 30, nodes: FIRST_NODES, first: true });
-          if (r.moves) { best = mapBack(r.moves, v); break; }
-        }
-      }
-      // Stage 1: improve the incumbent in every view, strictly shorter only.
-      if (best !== null && best.length > 0) {
-        for (const v of VIEWS) {
-          const r = solve2(viewCube(v), { maxLength: best.length - 1, nodes: NODES_PER_VIEW, first: false });
-          if (r.moves) {
-            const back = mapBack(r.moves, v);
-            if (back.length < best.length) best = back;
-          }
-        }
-      }
-      moves = best ?? [];
-    }
-  } catch {
-    moves = [];
-  }
-  mkdirSync(join(O, id), { recursive: true });
-  writeFileSync(join(O, id, 'solution.txt'), moves.map(moveName).join(' ') + '\n');
-}
+main();

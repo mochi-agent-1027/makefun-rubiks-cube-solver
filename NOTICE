@@ -5,5 +5,9 @@ implementation in cubejs 1.3.2 (MIT), as the bounty kit's house baseline does:
   "Copyright (c) 2018 Ludovic Fernandez", MIT licence (see LICENSE).
 
 The two-phase algorithm itself is Herbert Kociemba's. The search, the
-multi-view schedule (three U/D axes, two rotations per axis, cube and inverse)
-and the node-count budgeting are this entry's own work.
+multi-view schedule (three U/D axes, two rotations per axis, cube and inverse),
+the pre-move stage and the node-count budgeting are this entry's own work.
+
+solver.wasm is compiled locally from solver.ts (AssemblyScript) in this
+repository; the complete source of everything the entry runs is in the repo.
+AssemblyScript itself is only a build tool and is not shipped.
